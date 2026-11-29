@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Copied from React Bits as is; not our code to lint.
+    "app/components/TargetCursor.tsx",
   ]),
 ]);
 

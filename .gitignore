@@ -39,3 +39,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# git clones and mxcli catalogs made by the sync
+/work/
+
+# settings edited in the GUI (contains the MCP token)
+/data/

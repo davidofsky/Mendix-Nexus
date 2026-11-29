@@ -1,26 +1,151 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --foreground: #1f1f1f;
+  --background: #e5e0e0;
+  --grid-minor: rgb(0 0 0 / 0.04);
+  --grid-major: rgb(0 0 0 / 0.09);
+  --surface: rgb(255 255 255 / 0.5);
+  --backdrop: rgb(0 0 0 / 0.25);
+  --danger: #dc2626;
+  --accent: #FF40DD38; /* theme colour: buttons, borders, logo */
+  color-scheme: light;
+}
+
+/* Dark mode follows the operating system setting, unless the toggle saved a choice
+   (data-theme on <html>, set by ThemeToggle and the script in layout.tsx). */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --foreground: #e5e0e0;
+    --background: #141214;
+    --grid-minor: rgb(255 255 255 / 0.03);
+    --grid-major: rgb(255 255 255 / 0.07);
+    --surface: rgb(255 255 255 / 0.06);
+    --backdrop: rgb(0 0 0 / 0.6);
+    --danger: #f87171;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --foreground: #e5e0e0;
+  --background: #141214;
+  --grid-minor: rgb(255 255 255 / 0.03);
+  --grid-major: rgb(255 255 255 / 0.07);
+  --surface: rgb(255 255 255 / 0.06);
+  --backdrop: rgb(0 0 0 / 0.6);
+  --danger: #f87171;
+  color-scheme: dark;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
+  --color-accent: var(--accent);
+  --color-danger: var(--danger);
+  --font-sans: var(--font-inter-tight);
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+/* Base text size; everything else is sized relative to it (em/rem). */
+html {
+  font-size: 100%;
+}
+
+/* Section titles (Apps, Logs, settings, dialogs): large and tight, like the logo. */
+h2 {
+  font-size: 1.75em;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
 }
 
 body {
-  background: var(--background);
+  /* Graph paper: a fine 20px grid with a heavier line every 100px. */
+  background-color: var(--background);
+  background-image:
+    linear-gradient(var(--grid-major) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-major) 1px, transparent 1px),
+    linear-gradient(var(--grid-minor) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-minor) 1px, transparent 1px);
+  background-size: 100px 100px, 100px 100px, 20px 20px, 20px 20px;
+  background-attachment: fixed;
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-sans);
 }
+
+/* Shared button and input look. In the base layer, so Tailwind classes on an element still override it. */
+@layer base {
+  button {
+    background-color: var(--foreground);
+    color: var(--background);
+    padding: 0.5em 1em;
+    cursor: pointer;
+  }
+
+  /* Solid fill, so the grid or dot pattern behind an input never shows through. */
+  input {
+    background-color: var(--background);
+    border: 2px solid var(--accent);
+    padding: 0.75em;
+    outline: none;
+  }
+}
+
+/* Numbered monospace label above each section title on the page (01 /, 02 /, ...), not in dialogs. */
+.sections {
+  counter-reset: section;
+}
+.sections h2:not([role="dialog"] h2)::before {
+  counter-increment: section;
+  content: counter(section, decimal-leading-zero) " /";
+  display: block;
+  margin-bottom: 0.5em;
+  font-family: var(--font-geist-mono);
+  font-size: 0.4em;
+  font-weight: 400;
+  letter-spacing: 0.1em;
+  opacity: 0.6;
+}
+
+/* Hide the browser's built-in clear (x) button in search inputs. */
+input[type="search"]::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+/* Blinking block cursor for TypewriterText. */
+.terminal-cursor {
+  animation: terminal-blink 1s steps(1) infinite;
+}
+
+@keyframes terminal-blink {
+  50% { opacity: 0; }
+}
+
+/* ThemeToggle icon: moon in light mode (switch to dark), sun in dark mode (switch to light). */
+.theme-icon-sun {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .theme-icon-sun { display: inline; }
+  :root:not([data-theme="light"]) .theme-icon-moon { display: none; }
+}
+
+:root[data-theme="dark"] .theme-icon-sun { display: inline; }
+:root[data-theme="dark"] .theme-icon-moon { display: none; }
+
+/* Scrollable without a visible scrollbar (log panel). */
+.hidden-scrollbar {
+  scrollbar-width: none;
+}
+.hidden-scrollbar::-webkit-scrollbar {
+  display: none; /* Safari */
+}
+
+.dot-pattern {
+  background-image: radial-gradient(circle, #3388FF50 0.75px, var(--background) 1.25px);
+  background-size: 8px 8px;
+  background-color: var(--background);
+}
+
