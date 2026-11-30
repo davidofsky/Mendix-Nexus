@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Log } from "./log";
 import type { Driver } from "neo4j-driver";
 import { z } from "zod";
+import { addApp, checkApp } from "./apps";
 import { BRANCH_PATTERN, startSync } from "./jobs";
 
 // Given to the model when it connects (MCP `instructions`).
@@ -101,6 +102,7 @@ MATCH (a:Mx {app: $app, branch: $branch})-[r]->(b) RETURN type(r), a.type, b.typ
 - Condition expressions on an attribute of the context object (e.g. "IsDeleted in (false)") have no USES to that attribute, because the entity is not part of it; search in expression instead.
 - Member rights (MEMBER_READ/MEMBER_WRITE) have no xpath; the constraint of the access rule is on the ACCESS relation to the entity.
 - The graph is as current as the last sync. With the refresh tool you bring an app+branch up to date with the latest state on the Team Server.
+- With the add_app tool you start tracking a new app; its branches are then synced in the background.
 `.trim();
 
 const appParam = z.string().optional().describe("Mendix app UUID or app name (appName)");
@@ -222,6 +224,29 @@ export function createMcpServer(driver: Driver, log: Log) {
       }
       const job = await startSync(driver, log, appId, branch).done;
       return { isError: job.status === "failed", content: [{ type: "text" as const, text: JSON.stringify(job, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
+    "add_app",
+    {
+      description:
+        "Start tracking a Mendix app, like adding it on the home page. Its branches are then synced in the background (this can take several minutes per branch); afterwards the automatic sync keeps them up to date.",
+      inputSchema: {
+        appId: z.string().uuid().describe("Mendix app-UUID (project ID)"),
+        name: z.string().trim().min(1).describe("Name to show for the app"),
+      },
+    },
+    async ({ appId, name }) => {
+      const projectId = appId.toLowerCase();
+      try {
+        await addApp(driver, projectId, name);
+      } catch (e) {
+        return { isError: true, content: [{ type: "text" as const, text: e instanceof Error ? e.message : String(e) }] };
+      }
+      log.info({ appId: projectId }, `app "${name}" added via MCP`);
+      void checkApp(driver, projectId, log);
+      return { content: [{ type: "text" as const, text: `App "${name}" (${projectId}) added; its branches are syncing in the background.` }] };
     },
   );
 
