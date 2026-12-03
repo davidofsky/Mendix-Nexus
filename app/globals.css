@@ -2,13 +2,13 @@
 
 :root {
   --foreground: #1f1f1f;
-  --background: #e5e0e0;
+  --background: #e5e3db;
   --grid-minor: rgb(0 0 0 / 0.04);
   --grid-major: rgb(0 0 0 / 0.09);
   --surface: rgb(255 255 255 / 0.5);
   --backdrop: rgb(0 0 0 / 0.25);
   --danger: #dc2626;
-  --accent: #FF40DD38; /* theme colour: buttons, borders, logo */
+  --accent: #8A5CF538; /* theme colour: buttons, borders, logo */
   color-scheme: light;
 }
 
