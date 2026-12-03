@@ -11,3 +11,14 @@ export function getDriver(): Driver {
   );
   return g.neo4jDriver;
 }
+
+// Writes to Neo4j one at a time: concurrent syncs (of other branches) would otherwise deadlock on locks.
+// On globalThis, so MCP and the GUI share the same queue (see jobs.ts).
+const q = globalThis as unknown as { mendixWriteQueue?: Promise<unknown> };
+
+/** Runs `write` after all writes queued before it. */
+export function queueWrite<T>(write: () => Promise<T>): Promise<T> {
+  const result = (q.mendixWriteQueue ?? Promise.resolve()).then(write);
+  q.mendixWriteQueue = result.catch(() => {});
+  return result;
+}

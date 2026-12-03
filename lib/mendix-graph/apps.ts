@@ -3,7 +3,8 @@ import { promisify } from "node:util";
 import type { Driver } from "neo4j-driver";
 import { BRANCH_PATTERN, jobsOf, startSync } from "./jobs";
 import type { Log } from "./log";
-import { deleteGraph, gitAuthArgs, gitUrl } from "./sync";
+import { deleteGraph, gitAuthArgs, gitUrl, SYNC_FORMAT } from "./sync";
+import { refreshMarketplace } from "./marketplace";
 
 // The apps Mendix Nexus tracks are (:TrackedApp {projectId, name}) nodes. Their branches are not stored
 // separately: they are the (:App {app, branch, revision, ...}) nodes the sync writes, one per synced branch.
@@ -124,12 +125,13 @@ export async function checkApp(driver: Driver, projectId: string, log: Log) {
   const appLog = log.child({ appId: projectId });
   try {
     const remote = await remoteBranches(projectId);
+    // A branch synced with an older format counts as changed, so it gets what the sync writes now.
     const synced = new Map(
-      (await run<{ branch: string; revision: string }>(
+      (await run<{ branch: string; revision: string; syncFormat: number | null }>(
         driver,
-        "MATCH (a:App {app: $projectId}) RETURN a.branch AS branch, a.revision AS revision",
+        "MATCH (a:App {app: $projectId}) RETURN a.branch AS branch, a.revision AS revision, a.syncFormat AS syncFormat",
         { projectId },
-      )).map((r) => [r.branch, r.revision]),
+      )).map((r) => [r.branch, (r.syncFormat ?? 1) < SYNC_FORMAT ? "" : r.revision]),
     );
     checkErrors.delete(projectId);
     const changed = [...remote].filter(([branch, sha]) => synced.get(branch) !== sha).length;
@@ -156,6 +158,7 @@ export async function checkApp(driver: Driver, projectId: string, log: Log) {
 export async function checkAllApps(driver: Driver, log: Log) {
   const apps = await run<{ projectId: string }>(driver, "MATCH (t:TrackedApp) RETURN t.projectId AS projectId", {});
   for (const { projectId } of apps) await checkApp(driver, projectId, log);
+  await refreshMarketplace(driver, log).catch((err) => log.error({ err }, "could not fetch marketplace versions"));
 }
 
 /** Checks all apps now and then every 5 minutes; a round that is still busy makes the next one skip. */

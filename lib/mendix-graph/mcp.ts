@@ -3,6 +3,7 @@ import type { Log } from "./log";
 import type { Driver } from "neo4j-driver";
 import { z } from "zod";
 import { addApp, checkApp } from "./apps";
+import { marketplaceUsage } from "./marketplace";
 import { BRANCH_PATTERN, startSync } from "./jobs";
 
 // Given to the model when it connects (MCP `instructions`).
@@ -103,6 +104,11 @@ MATCH (a:Mx {app: $app, branch: $branch})-[r]->(b) RETURN type(r), a.type, b.typ
 - Member rights (MEMBER_READ/MEMBER_WRITE) have no xpath; the constraint of the access rule is on the ACCESS relation to the entity.
 - The graph is as current as the last sync. With the refresh tool you bring an app+branch up to date with the latest state on the Team Server.
 - With the add_app tool you start tracking a new app; its branches are then synced in the background.
+
+## Marketplace modules
+- A :Module that comes from the Marketplace has marketplaceContentId and marketplaceVersion (the installed version), and a relation (:Module)-[:FROM_MARKETPLACE {version}]->(:MarketplaceModule).
+- :MarketplaceModule (not :Mx; one per Marketplace content item, shared by all apps) has contentId, name, publisher, latestVersion, versions (JSON list of {version, minMendix, maxMendix, publishedAt}), fetchedAt and error (if the versions couldn't be fetched). It is removed when no app uses it anymore.
+- Whether a module is outdated depends on the Mendix version of the branch (:App.mendixVersion): use the marketplace_modules tool, which compares the versions for you. A module is outdated when a newer version exists that supports that Mendix version; newerMajor marks updates with possibly breaking changes.
 `.trim();
 
 const appParam = z.string().optional().describe("Mendix app UUID or app name (appName)");
@@ -224,6 +230,24 @@ export function createMcpServer(driver: Driver, log: Log) {
       }
       const job = await startSync(driver, log, appId, branch).done;
       return { isError: job.status === "failed", content: [{ type: "text" as const, text: JSON.stringify(job, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
+    "marketplace_modules",
+    {
+      description:
+        "Marketplace modules per app+branch: installed version, newest version compatible with the branch's Mendix version (latestCompatible), newest overall (latest) and status (outdated, current or unknown when the versions couldn't be fetched). Use it to find which apps are behind.",
+      inputSchema: {
+        app: appParam,
+        branch: branchParam,
+        outdatedOnly: z.boolean().default(true).describe("Only modules with a newer compatible version"),
+      },
+    },
+    async ({ app, branch, outdatedOnly }) => {
+      const rows = await marketplaceUsage(driver, { app, branch });
+      const result = outdatedOnly ? rows.filter((r) => r.status === "outdated") : rows;
+      return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
     },
   );
 

@@ -43,7 +43,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           blendMode="normal"
           spinDuration={0}
         />
-        <div className="w-full max-w-[800px] mx-auto">{children}</div>
+        <div className="w-full max-w-[1800px] mx-auto">{children}</div>
       </body>
     </html>
   );

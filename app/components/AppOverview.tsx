@@ -75,7 +75,7 @@ export default function AppOverview({ initialApps, initialError }: { initialApps
       />
       {loadError && <p className="text-[0.75em] text-danger">{loadError}</p>}
       {!loadError && visibleApps.length === 0 && <p className="text-[0.75em] opacity-60">No apps found</p>}
-      <ul className="flex flex-col gap-[0.5em]">
+      <ul className="flex flex-col gap-[0.5em] xl:max-h-[70vh] xl:overflow-y-auto">
         {visibleApps.map((app) => (
           <li key={app.projectId} className="dot-pattern p-[1em]">
             <div className="flex items-center justify-between">

@@ -6,11 +6,13 @@ import type { Log } from "./log";
 import neo4j, { type Driver, type ManagedTransaction } from "neo4j-driver";
 import { readCatalog, uiDocuments, type Edge, type Node } from "./catalog";
 import { getMendixPat } from "../settings";
+import { queueWrite } from "./db";
+import { readMarketplaceModules, refreshMarketplace, resolveContentIds, type MarketplaceModuleRef } from "./marketplace";
+
+// Raise when the sync writes something new to the graph: branches synced with an older format are synced again.
+export const SYNC_FORMAT = 4; // 2: marketplace modules, 3: also those of Mendix 11 apps, 4: also those without content ID
 
 const gitBaseUrl = process.env.MENDIX_GIT_URL ?? "https://git.api.mendix.com";
-// Writes to Neo4j one at a time: concurrent syncs (of other branches) would otherwise deadlock on locks.
-// On globalThis, so MCP and the GUI share the same queue (see jobs.ts).
-const g = globalThis as unknown as { mendixWriteQueue?: Promise<unknown> };
 
 /**
  * Git options for the Team Server. The PAT (set in the GUI, see lib/settings.ts) is sent as a header,
@@ -57,6 +59,11 @@ export async function syncBranch(driver: Driver, app: string, branch: string, lo
     return "";
   });
   const { nodes, edges, meta } = readCatalog(catalogFile, describeOutput);
+  const marketplace = await resolveContentIds(driver, readMarketplaceModules(dir, catalogFile));
+  for (const m of marketplace) {
+    const node = nodes.find((n) => n.type === "MODULE" && n.qn === m.module);
+    if (node) Object.assign(node.props, { marketplaceContentId: m.contentId, marketplaceVersion: m.version });
+  }
   const appName = mprs[0].replace(/\.mpr$/, ""); // name of the .mpr file, e.g. "PV - WMS"
   log.info({ appName, nodes: nodes.length, edges: edges.length }, `catalog read: ${nodes.length} nodes, ${edges.length} edges`);
 
@@ -66,14 +73,17 @@ export async function syncBranch(driver: Driver, app: string, branch: string, lo
   ).stdout.trim().split("\x1f");
   nodes.push({
     type: "APP", qn: app, name: appName, module: "", description: "", excluded: false,
-    props: { revision, commitDate, commitMessage, syncedAt: new Date().toISOString(), mendixVersion: meta.mendix_version ?? "" },
+    props: { revision, commitDate, commitMessage, syncedAt: new Date().toISOString(), mendixVersion: meta.mendix_version ?? "", syncFormat: SYNC_FORMAT },
   });
 
   // 3. To Neo4j: replace the graph of this app+branch in one transaction,
   //    so readers (MCP) never see a half-updated graph.
-  const write = (g.mendixWriteQueue ?? Promise.resolve()).then(() => writeGraph(driver, app, appName, branch, nodes, edges, log));
-  g.mendixWriteQueue = write.catch(() => {});
-  return { ...(await write), revision, commitDate };
+  const counts = await queueWrite(() => writeGraph(driver, app, appName, branch, nodes, edges, marketplace, log));
+  // Versions of modules that are new in the graph (others are refreshed daily, see checkAllApps).
+  await refreshMarketplace(driver, log, marketplace.map((m) => m.contentId)).catch((err) =>
+    log.warn({ err }, "could not fetch marketplace versions"),
+  );
+  return { ...counts, revision, commitDate };
 }
 
 /** Deletes the graph and clone of one branch (gone on the Team Server), or without a branch, of the whole app. */
@@ -87,13 +97,12 @@ export async function deleteGraph(driver: Driver, app: string, branch: string | 
           branch: branch ?? null,
         }),
       );
+      await session.executeWrite((tx) => tx.run(DELETE_UNUSED_MARKETPLACE_MODULES));
     } finally {
       await session.close();
     }
   };
-  const write = (g.mendixWriteQueue ?? Promise.resolve()).then(remove);
-  g.mendixWriteQueue = write.catch(() => {});
-  await write;
+  await queueWrite(remove);
   rmSync(workDir(app, branch), { recursive: true, force: true });
   log.info({ appId: app, branch }, branch === undefined ? "graph deleted" : "branch deleted on the Team Server, graph removed");
 }
@@ -105,6 +114,7 @@ async function writeGraph(
   branch: string,
   nodes: Node[],
   edges: Edge[],
+  marketplace: MarketplaceModuleRef[],
   log: Log,
 ) {
   const session = driver.session();
@@ -112,6 +122,9 @@ async function writeGraph(
     await session.run("DROP CONSTRAINT mx_key IF EXISTS"); // old key without branch
     await session.run(
       "CREATE CONSTRAINT mx_key_branch IF NOT EXISTS FOR (n:Mx) REQUIRE (n.app, n.branch, n.type, n.qn) IS UNIQUE",
+    );
+    await session.run(
+      "CREATE CONSTRAINT marketplace_content_id IF NOT EXISTS FOR (m:MarketplaceModule) REQUIRE m.contentId IS UNIQUE",
     );
     const key = { app, branch };
     await session.executeWrite(async (tx) => {
@@ -147,6 +160,17 @@ async function writeGraph(
         await tx.run(`MATCH (n:Mx {app: $app, branch: $branch, type: $type}) SET n:${label(type)}`, { ...key, type });
       }
       await tx.run("MATCH (n:Mx {app: $app, branch: $branch}) SET n.appName = $appName", { ...key, appName });
+
+      // Marketplace modules: shared (:MarketplaceModule) nodes, one per Marketplace content item, used by the
+      // modules of all apps. The old FROM_MARKETPLACE relations of this branch are gone through DETACH DELETE.
+      await tx.run(
+        `UNWIND $rows AS r
+         MATCH (m:Mx {app: $app, branch: $branch, type: 'MODULE', qn: r.module})
+         MERGE (mm:MarketplaceModule {contentId: r.contentId}) ON CREATE SET mm.name = r.module
+         CREATE (m)-[:FROM_MARKETPLACE {version: r.version}]->(mm)`,
+        { ...key, rows: marketplace.map((m) => ints(m)) },
+      );
+      await tx.run(DELETE_UNUSED_MARKETPLACE_MODULES);
       await linkApps(tx, key);
     });
     log.info("Neo4j updated");
@@ -155,6 +179,10 @@ async function writeGraph(
     await session.close();
   }
 }
+
+// Marketplace modules that no app (branch) uses anymore.
+const DELETE_UNUSED_MARKETPLACE_MODULES =
+  "MATCH (mm:MarketplaceModule) WHERE NOT EXISTS { MATCH ()-[:FROM_MARKETPLACE]->(mm) } DELETE mm";
 
 /**
  * Relations between apps, in both directions for this app+branch (as consumer and as provider). The old ones are
