@@ -34,7 +34,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           }}
         />
       </head>
-      <body className="min-h-full flex flex-col">
+      <body className="min-h-full flex flex-col overflow-x-clip">
         <ThemeToggle />
         <TargetCursor
           targetSelector="button:not(:disabled), a[href], input, select, textarea, summary, [role='button']"
