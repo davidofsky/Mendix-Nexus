@@ -4,13 +4,13 @@ import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Log } from "./log";
 import neo4j, { type Driver, type ManagedTransaction } from "neo4j-driver";
-import { readCatalog, uiDocuments, type Edge, type Node } from "./catalog";
+import { flowDocuments, readCatalog, uiDocuments, type Edge, type Node } from "./catalog";
 import { getMendixPat } from "../settings";
 import { queueWrite } from "./db";
 import { readMarketplaceModules, refreshMarketplace, resolveContentIds, type MarketplaceModuleRef } from "./marketplace";
 
 // Raise when the sync writes something new to the graph: branches synced with an older format are synced again.
-export const SYNC_FORMAT = 4; // 2: marketplace modules, 3: also those of Mendix 11 apps, 4: also those without content ID
+export const SYNC_FORMAT = 5; // 2: marketplace modules, 3: also those of Mendix 11 apps, 4: also those without content ID, 5: flow details (XPath in loops, SETS, Variable, ListOperation)
 
 const gitBaseUrl = process.env.MENDIX_GIT_URL ?? "https://git.api.mendix.com";
 
@@ -53,9 +53,10 @@ export async function syncBranch(driver: Driver, app: string, branch: string, lo
   const mpr = join(dir, mprs[0]);
   const catalogFile = join(dir, ".mxcli", "catalog.db");
   await run(log, process.env.MXCLI || "mxcli", ["-p", mpr, "-c", "REFRESH CATALOG FULL FORCE"]);
-  // Visibility conditions are not in the catalog; we get them from DESCRIBE. If that fails, continue without.
-  const describeOutput = await describeUi(mpr, catalogFile, log).catch((err) => {
-    log.warn({ err }, "could not read visibility conditions; continuing without them");
+  // Visibility conditions and flow details are not (fully) in the catalog; we get them from DESCRIBE.
+  // If that fails, continue without.
+  const describeOutput = await describeModel(mpr, catalogFile, log).catch((err) => {
+    log.warn({ err }, "could not read visibility conditions and flow details; continuing without them");
     return "";
   });
   const { nodes, edges, meta } = readCatalog(catalogFile, describeOutput);
@@ -221,11 +222,12 @@ async function linkApps(tx: ManagedTransaction, key: { app: string; branch: stri
   );
 }
 
-/** MDL of all pages, snippets and layouts, in one mxcli call (so the project is only loaded once). */
-async function describeUi(mpr: string, catalogFile: string, log: Log) {
-  const script = join(dirname(catalogFile), "describe-ui.mdl");
-  writeFileSync(script, uiDocuments(catalogFile).map((d) => `DESCRIBE ${d.type} ${d.qn};`).join("\n"));
-  log.info("mxcli DESCRIBE pages, snippets and layouts");
+/** MDL of all pages, snippets, layouts, microflows, nanoflows and rules, in one mxcli call (so the project is only loaded once). */
+async function describeModel(mpr: string, catalogFile: string, log: Log) {
+  const script = join(dirname(catalogFile), "describe-model.mdl");
+  const documents = [...uiDocuments(catalogFile), ...flowDocuments(catalogFile)];
+  writeFileSync(script, documents.map((d) => `DESCRIBE ${d.type} ${d.qn};`).join("\n"));
+  log.info("mxcli DESCRIBE pages, snippets, layouts and flows");
   const { stdout } = await promisify(execFile)(process.env.MXCLI || "mxcli", ["exec", "-p", mpr, script], {
     maxBuffer: 1024 * 1024 * 1024,
   });

@@ -12,7 +12,9 @@ export type Edge = { sourceType: string; source: string; targetType: string; tar
  * - security (tables `permissions` and `role_mappings`): ModuleRole/UserRole nodes, ACCESS and HAS_ROLE;
  * - decisions in flows (views `activities` and `flows`) as Decision nodes with HAS_DECISION, GUARDS and USES;
  * - visibility and editability conditions of widgets from `describeOutput` (MDL of DESCRIBE PAGE/SNIPPET/
- *   LAYOUT, the catalog doesn't have them) as Condition nodes with HAS_CONDITION and USES.
+ *   LAYOUT, the catalog doesn't have them) as Condition nodes with HAS_CONDITION and USES;
+ * - from the MDL of DESCRIBE MICROFLOW/NANOFLOW/RULE in `describeOutput`: XPaths of retrieves the catalog misses,
+ *   values set by CREATE/CHANGE (SETS), and variables and list operations as Variable and ListOperation nodes.
  * `excluded` comes from the views `microflows` (also nanoflows and rules) and `pages`; other types don't have it.
  */
 export function readCatalog(file: string, describeOutput = ""): { nodes: Node[]; edges: Edge[]; meta: Record<string, string> } {
@@ -75,7 +77,10 @@ export function readCatalog(file: string, describeOutput = ""): { nodes: Node[];
     }
 
     // XPath expressions. For access rules (DOMAIN_MODEL) the document is the entity.
+    const xpaths = { components: new Set<string>(), expressions: new Set<string>() };
     for (const x of all(`SELECT * FROM xpath_expressions`)) {
+      xpaths.components.add(x.ComponentId);
+      xpaths.expressions.add(`${x.DocumentQualifiedName}|${(x.XPathExpression ?? "").replace(/\s+/g, "")}`);
       const docType = x.DocumentType === "DOMAIN_MODEL" ? "ENTITY" : x.DocumentType;
       const doc = byKey.get(`${docType}|${x.DocumentQualifiedName}`);
       add({
@@ -146,7 +151,9 @@ export function readCatalog(file: string, describeOutput = ""): { nodes: Node[];
       if (!params.has(p.MicroflowId)) params.set(p.MicroflowId, []);
       params.get(p.MicroflowId)!.push(`${p.Name}: ${p.ParameterType}`);
     }
+    const returnTypes = new Map<string, string>();
     for (const m of all(`SELECT * FROM microflows`)) {
+      returnTypes.set(m.QualifiedName, m.ReturnType ?? "");
       enrich([m.MicroflowType], m.QualifiedName, {
         returnType: m.ReturnType ?? "", parameters: params.get(m.Id) ?? [], activityCount: m.ActivityCount ?? 0,
         complexity: m.Complexity ?? 0, applyEntityAccess: m.ApplyEntityAccess === 1,
@@ -155,7 +162,9 @@ export function readCatalog(file: string, describeOutput = ""): { nodes: Node[];
 
     // Entities. An external entity is also in objects as a separate EXTERNAL_ENTITY; the relations point to
     // the ENTITY, so the OData details go there and the separate duplicate is dropped.
+    const generalizations = new Map<string, string>();
     for (const e of all(`SELECT * FROM entities`)) {
+      if (e.Generalization) generalizations.set(e.QualifiedName, e.Generalization);
       enrich(["ENTITY"], e.QualifiedName, {
         entityType: e.EntityType ?? "", hasEventHandlers: e.HasEventHandlers === 1, isExternal: e.IsExternal === 1,
         externalService: e.ExternalService ?? "",
@@ -260,15 +269,19 @@ export function readCatalog(file: string, describeOutput = ""): { nodes: Node[];
 
     // Names in an expression (associations, attributes, entities, enumeration values, module roles) as USES.
     // Variables ($x, $x.Attr) and bare attribute names without a module can't be resolved and are dropped.
-    const uses = (type: string, qn: string, expression: string) => {
+    const uses = (type: string, qn: string, expression: string,
+      prefer = ["ASSOCIATION", "ATTRIBUTE", "ENTITY", "ENUMERATION_VALUE", "ENUMERATION", "MODULE_ROLE", "RULE"]) => {
       for (const [ref] of expression.matchAll(/(?<![$\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+/g)) {
-        const t = resolve(ref, ["ASSOCIATION", "ATTRIBUTE", "ENTITY", "ENUMERATION_VALUE", "ENUMERATION", "MODULE_ROLE", "RULE"]);
+        const t = resolve(ref, prefer);
         if (t) edge(type, qn, "USES", t, ref);
       }
     };
 
     // Decisions in microflows, nanoflows and rules, with what happens per branch of the flow.
     readDecisions(all, byKey, add, edge, resolve, uses);
+
+    // XPaths, values, variables and list operations in flows (from DESCRIBE).
+    readFlowDetails(parseFlows(describeOutput), all, byKey, add, edge, resolve, uses, { xpaths, returnTypes, generalizations, sides });
 
     // Visibility and editability of widgets (from DESCRIBE, because the catalog doesn't have them).
     for (const c of parseConditions(describeOutput)) {
@@ -299,6 +312,16 @@ export function uiDocuments(file: string): { type: "PAGE" | "SNIPPET" | "LAYOUT"
     const q = (table: string, type: "PAGE" | "SNIPPET" | "LAYOUT") =>
       (db.prepare(`SELECT QualifiedName AS qn FROM ${table}`).all() as { qn: string }[]).map((r) => ({ type, qn: r.qn }));
     return [...q("pages", "PAGE"), ...q("snippets", "SNIPPET"), ...q("layouts", "LAYOUT")];
+  } finally {
+    db.close();
+  }
+}
+
+/** Microflows, nanoflows and rules from the catalog, to fetch their details with DESCRIBE. */
+export function flowDocuments(file: string): { type: string; qn: string }[] {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    return db.prepare(`SELECT MicroflowType AS type, QualifiedName AS qn FROM microflows`).all() as { type: string; qn: string }[];
   } finally {
     db.close();
   }
@@ -432,9 +455,10 @@ export function parseConditions(mdl: string): WidgetCondition[] {
   let document = "", documentType = "";
   const lines = mdl.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
-    const header = lines[i].match(/^create (?:or modify )?(page|snippet|layout) ([\w.]+)/i);
+    const header = lines[i].match(/^create (?:or modify )?(\w+) ([\w.]+)/i);
     if (header) {
-      [documentType, document] = [header[1].toUpperCase(), header[2]];
+      // Other documents (microflows) are in the same output; skip their contents.
+      [documentType, document] = /^(page|snippet|layout)$/i.test(header[1]) ? [header[1].toUpperCase(), header[2]] : ["", ""];
       continue;
     }
     // Widgets have a name; rows and columns of a layout grid don't (`row (Visible: …)`).
@@ -492,4 +516,228 @@ function splitTopLevel(s: string): string[] {
   }
   if (cur.trim()) parts.push(cur);
   return parts;
+}
+
+export type ParsedFlow = {
+  type: string; qn: string; params: { name: string; type: string }[]; statements: { position: string; text: string }[];
+};
+
+// Statements we read from a flow; others (if, call, commit, …) are only skipped.
+const FLOW_STATEMENT = /^(?:declare|set|change|retrieve|add|remove|clear)\s|^\$\w+\s*=\s/;
+
+/**
+ * Statements of microflows, nanoflows and rules from the MDL of `DESCRIBE MICROFLOW/NANOFLOW/RULE`, with the
+ * position of their activity (`@position(x, y)` above the statement). A statement runs until the `;` outside
+ * quotes and parentheses, possibly over several lines; `loop $x in $list` has no `;` and is taken as one line.
+ */
+export function parseFlows(mdl: string): ParsedFlow[] {
+  const out: ParsedFlow[] = [];
+  let flow: ParsedFlow | undefined, inBody = false, position = "", pending = "";
+  let buf: string[] | undefined, depth = 0, quote = false;
+  for (const line of mdl.split(/\r?\n/)) {
+    const atStart = depth === 0 && !quote && !buf;
+    // Scan the line; `end` is where a top-level `;` ends the statement being read.
+    let end = -1;
+    for (let c = 0; c < line.length; c++) {
+      const ch = line[c];
+      if (quote) quote = ch !== "'";
+      else if (ch === "'") quote = true;
+      else if (ch === "(") depth++;
+      else if (ch === ")") depth--;
+      else if (ch === ";" && depth === 0 && end < 0) end = c;
+    }
+    if (atStart) {
+      const header = line.match(/^create (?:or modify )?(\w+) ([\w.]+)/i);
+      if (header) {
+        flow = /^(microflow|nanoflow|rule)$/i.test(header[1])
+          ? { type: header[1].toUpperCase(), qn: header[2], params: [], statements: [] }
+          : undefined;
+        if (flow) out.push(flow);
+        inBody = false;
+        continue;
+      }
+    }
+    if (!flow) continue;
+    if (!inBody) {
+      const param = line.match(/^\s*\$(\w+):\s*(.+?),?\s*$/);
+      if (param) flow.params.push({ name: param[1], type: param[2] });
+      else if (line.trim() === "begin") inBody = true;
+      continue;
+    }
+    if (atStart) {
+      const text = line.trim();
+      if (/^end;$/.test(line)) {
+        inBody = false;
+        continue;
+      }
+      if (text.startsWith("@")) {
+        const pos = text.match(/^@position\((-?\d+),\s*(-?\d+)\)/);
+        if (pos) position = `${pos[1]},${pos[2]}`;
+        continue;
+      }
+      pending = position;
+      position = "";
+      if (/^loop \$\w+ in \$\w+/.test(text)) flow.statements.push({ position: pending, text });
+      else if (FLOW_STATEMENT.test(text)) buf = [];
+      else continue;
+    }
+    if (!buf) continue;
+    buf.push(end < 0 ? line : line.slice(0, end));
+    if (end >= 0) {
+      flow.statements.push({ position: pending, text: buf.join("\n").trim() });
+      buf = undefined;
+    }
+  }
+  return out;
+}
+
+const LIST_OPERATIONS = /^\$(\w+) = (count|sum|average|minimum|maximum|filter|find|sort|head|tail|union|intersect|subtract|contains|equals|range)\s+([\s\S]*)$/;
+// List operations whose result is a list or object of the same entity as the input list.
+const SAME_ENTITY = new Set(["filter", "find", "sort", "head", "tail", "union", "intersect", "subtract", "range"]);
+
+/**
+ * What the catalog doesn't record about flows, from their MDL (see parseFlows):
+ * - XPaths of database retrieves that are not in the catalog (mxcli skips those inside loops), as XPath nodes;
+ * - per CREATE/CHANGE the value per attribute or association: (Flow)-[:SETS {action, variable, operator, value}]->(Attribute|Association);
+ *   for a bare attribute name the entity comes from the type of the variable, which we follow through the flow;
+ * - declare/set of variables as Variable nodes and list actions as ListOperation nodes, with their expression.
+ * A node gets the id of its activity in the catalog (matched on flow and position), otherwise flow#n.
+ */
+function readFlowDetails(
+  flows: ParsedFlow[],
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- catalog rows are untyped SQLite rows
+  all: (sql: string) => any[],
+  byKey: Map<string, Node>,
+  add: (n: Omit<Node, "excluded" | "description"> & Partial<Node>) => void,
+  edge: (sourceType: string, source: string, kind: string, targetType: string, target: string, props?: Props) => void,
+  resolve: (qn: string, prefer: string[]) => string | undefined,
+  uses: (type: string, qn: string, expression: string, prefer?: string[]) => void,
+  info: {
+    xpaths: { components: Set<string>; expressions: Set<string> }; returnTypes: Map<string, string>;
+    generalizations: Map<string, string>; sides: Map<string, { from: string; to: string }>;
+  },
+) {
+  const ids = new Map<string, string>();
+  for (const a of all(`SELECT Id, MicroflowQualifiedName AS mf, X, Y FROM activities WHERE ActivityType <> 'Annotation'`)) {
+    const key = `${a.mf}|${a.X},${a.Y}`;
+    if (!ids.has(key)) ids.set(key, a.Id);
+  }
+  const entity = (type: string | undefined) => {
+    const e = type?.replace(/^(?:List of\s+|Object:|List:)/, "").trim();
+    return e && resolve(e, ["ENTITY"]) ? e : undefined;
+  };
+  // The entity at the other end of an association, seen from (a specialization of) `from`.
+  const across = (from: string | undefined, assoc: string) => {
+    const s = info.sides.get(assoc);
+    if (!s) return undefined;
+    if (s.from === s.to) return s.from;
+    for (let e = from; e; e = info.generalizations.get(e)) {
+      if (e === s.from) return s.to;
+      if (e === s.to) return s.from;
+    }
+  };
+  // An attribute (bare name, also inherited) or association of an entity. MDL sometimes leaves out the module
+  // of an association in the module of the entity; then we look there.
+  const member = (ent: string | undefined, name: string): [string, string] | undefined => {
+    if (name.includes(".")) {
+      const t = resolve(name, ["ASSOCIATION", "ATTRIBUTE"]);
+      return t ? [t, name] : undefined;
+    }
+    for (let e = ent; e; e = info.generalizations.get(e)) {
+      if (resolve(`${e}.${name}`, ["ATTRIBUTE"])) return ["ATTRIBUTE", `${e}.${name}`];
+      const assoc = `${e.split(".")[0]}.${name}`;
+      if (resolve(assoc, ["ASSOCIATION"])) return ["ASSOCIATION", assoc];
+    }
+  };
+
+  for (const f of flows) {
+    const docType = resolve(f.qn, ["MICROFLOW", "NANOFLOW", "RULE"]);
+    if (!docType) continue;
+    const excluded = byKey.get(`${docType}|${f.qn}`)?.excluded ?? false;
+    const flowModule = f.qn.split(".")[0];
+    const types = new Map<string, string | undefined>(); // variable -> entity
+    const declared = new Map<string, string>(); // variable -> data type of declare
+    for (const p of f.params) types.set(p.name, entity(p.type));
+
+    const variable = (id: string, action: string, name: string, expression: string) => {
+      add({
+        type: "VARIABLE", qn: id, name: `$${name}`, module: flowModule, excluded,
+        props: { action, variable: `$${name}`, dataType: declared.get(name) ?? "", expression, document: f.qn },
+      });
+      edge(docType, f.qn, "HAS_VARIABLE", "VARIABLE", id);
+      uses("VARIABLE", id, expression);
+    };
+    const listOperation = (id: string, operation: string, variable: string, list: string, expression: string, ent?: string) => {
+      add({
+        type: "LIST_OPERATION", qn: id, name: `${operation} ${list || variable}`.trim(), module: flowModule, excluded,
+        props: { operation, variable, list, expression, document: f.qn },
+      });
+      edge(docType, f.qn, "HAS_LIST_OPERATION", "LIST_OPERATION", id);
+      if (ent) edge("LIST_OPERATION", id, "ON", "ENTITY", ent);
+      uses("LIST_OPERATION", id, expression);
+      // `by Attribute` (filter, find, sort, sum, …) is an attribute of the list's entity.
+      const by = expression.match(/\bby\s+"?(\w+)"?/)?.[1];
+      const m = by && member(ent, by);
+      if (m) edge("LIST_OPERATION", id, "USES", m[0], m[1]);
+    };
+
+    f.statements.forEach((s, i) => {
+      const id = ids.get(`${f.qn}|${s.position}`) ?? `${f.qn}#${i + 1}`;
+      const t = s.text;
+      let m: RegExpMatchArray | null;
+      if ((m = t.match(/^retrieve \$(\w+) from \$(\w+)\/([\w.]+)\s*$/))) {
+        types.set(m[1], across(types.get(m[2]), m[3]));
+      } else if ((m = t.match(/^retrieve \$(\w+) from ([\w.]+)([\s\S]*)$/))) {
+        types.set(m[1], m[2]);
+        // Clauses each start on their own line: where …, sort by …, limit …, offset …, first.
+        const where = m[3].split(/\n\s*(?=(?:where|sort by|limit|offset|first)\b)/).find((c) => c.startsWith("where"))?.slice(5).trim();
+        if (!where) return;
+        const expression = where.startsWith("[") ? where : `[${where}]`;
+        if (info.xpaths.components.has(id) || info.xpaths.expressions.has(`${f.qn}|${expression.replace(/\s+/g, "")}`)) return;
+        add({
+          type: "XPATH", qn: id, name: "", module: flowModule, excluded,
+          props: { expression, usage: "RETRIEVE", component: "RETRIEVE_ACTION", widget: "", parameterized: expression.includes("$"), document: f.qn },
+        });
+        edge(docType, f.qn, "HAS_XPATH", "XPATH", id);
+        if (resolve(m[2], ["ENTITY"])) edge("XPATH", id, "ON", "ENTITY", m[2]);
+        uses("XPATH", id, expression, ["ASSOCIATION", "ENTITY"]);
+      } else if ((m = t.match(/^\$(\w+) = create list of ([\w.]+)\s*$/))) {
+        types.set(m[1], entity(m[2]));
+        listOperation(id, "CREATE_LIST", `$${m[1]}`, "", "", entity(m[2]));
+      } else if ((m = t.match(/^(?:\$(\w+) = create ([A-Za-z_]\w*\.\w+)|change \$(\w+))/))) {
+        const [action, variable, ent] = m[1] ? ["CREATE", m[1], entity(m[2])] : ["CHANGE", m[3], types.get(m[3])];
+        if (m[1]) types.set(variable, ent);
+        // mxcli leaves out CHANGE when the object comes from a loop, an association or a call; duplicates of the
+        // catalog's own relation are removed when writing the graph.
+        else if (ent) edge(docType, f.qn, "change", "ENTITY", ent);
+        const rest = t.slice(m[0].length).trim();
+        if (!rest.startsWith("(")) return;
+        for (const part of splitTopLevel(parenthesized([rest], 0, 0))) {
+          const a = part.match(/^\s*([\w.]+)\s*(\+=|-=|=)\s*([\s\S]*?)\s*$/);
+          const target = a && member(ent, a[1]);
+          if (target) edge(docType, f.qn, "SETS", target[0], target[1], { action, variable: `$${variable}`, operator: a[2], value: a[3] });
+        }
+      } else if ((m = t.match(/^declare \$(\w+)\s+([^=]+?)(?:\s*=\s*([\s\S]*))?$/))) {
+        types.set(m[1], entity(m[2]));
+        declared.set(m[1], m[2].trim());
+        variable(id, "DECLARE", m[1], m[3] ?? "");
+      } else if ((m = t.match(/^set \$(\w+)\s*=\s*([\s\S]*)$/))) {
+        variable(id, "SET", m[1], m[2]);
+      } else if ((m = t.match(/^\$(\w+) = call (?:microflow|nanoflow) ([\w.]+)/))) {
+        types.set(m[1], entity(info.returnTypes.get(m[2])));
+      } else if ((m = t.match(/^loop \$(\w+) in \$(\w+)/))) {
+        types.set(m[1], types.get(m[2]));
+      } else if ((m = t.match(LIST_OPERATIONS))) {
+        const [, out, op, rest] = m;
+        const list = (op === "contains" ? rest.match(/\bin \$(\w+)/) : op === "subtract" ? rest.match(/\bfrom \$(\w+)/) : rest.match(/^\$(\w+)/))?.[1] ?? "";
+        const ent = types.get(list);
+        if (SAME_ENTITY.has(op)) types.set(out, ent);
+        listOperation(id, op.toUpperCase(), `$${out}`, list && `$${list}`, rest, ent);
+      } else if ((m = t.match(/^(add|remove) ([\s\S]+?) (?:to|from) (\$(\w+)[\w./]*)$/))) {
+        listOperation(id, m[1].toUpperCase(), "", m[3], m[2], m[3] === `$${m[4]}` ? types.get(m[4]) : undefined);
+      } else if ((m = t.match(/^clear \$(\w+)$/))) {
+        listOperation(id, "CLEAR", "", `$${m[1]}`, "", types.get(m[1]));
+      }
+    });
+  }
 }
