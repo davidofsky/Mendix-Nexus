@@ -1,16 +1,17 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readdirSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Log } from "./log";
 import neo4j, { type Driver, type ManagedTransaction } from "neo4j-driver";
 import { flowDocuments, readCatalog, uiDocuments, type Edge, type Node } from "./catalog";
+import { describeDocuments } from "./describe";
 import { getMendixPat } from "../settings";
 import { queueWrite } from "./db";
 import { readMarketplaceModules, refreshMarketplace, resolveContentIds, type MarketplaceModuleRef } from "./marketplace";
 
 // Raise when the sync writes something new to the graph: branches synced with an older format are synced again.
-export const SYNC_FORMAT = 5; // 2: marketplace modules, 3: also those of Mendix 11 apps, 4: also those without content ID, 5: flow details (XPath in loops, SETS, Variable, ListOperation)
+export const SYNC_FORMAT = 6; // 2: marketplace modules, 3: also those of Mendix 11 apps, 4: also those without content ID, 5: flow details (XPath in loops, SETS, Variable, ListOperation), 6: DESCRIBE in parallel batches, without Marketplace flows, flowDetails/skippedDocuments on :App
 
 const gitBaseUrl = process.env.MENDIX_GIT_URL ?? "https://git.api.mendix.com";
 
@@ -54,13 +55,21 @@ export async function syncBranch(driver: Driver, app: string, branch: string, lo
   const catalogFile = join(dir, ".mxcli", "catalog.db");
   await run(log, process.env.MXCLI || "mxcli", ["-p", mpr, "-c", "REFRESH CATALOG FULL FORCE"]);
   // Visibility conditions and flow details are not (fully) in the catalog; we get them from DESCRIBE.
-  // If that fails, continue without.
-  const describeOutput = await describeModel(mpr, catalogFile, log).catch((err) => {
+  // Flows of Marketplace modules are left out: nobody needs their details, and mxcli can get stuck on them
+  // (e.g. CountriesV11). Documents that fail are skipped; if DESCRIBE fails altogether, continue without.
+  const marketplaceRefs = readMarketplaceModules(dir, catalogFile);
+  const marketplaceModules = new Set(marketplaceRefs.map((m) => m.module));
+  const documents = [
+    ...uiDocuments(catalogFile),
+    ...flowDocuments(catalogFile).filter((d) => !marketplaceModules.has(d.qn.split(".")[0])),
+  ];
+  log.info(`mxcli DESCRIBE ${documents.length} pages, snippets, layouts and flows`);
+  const describe = await describeDocuments(mpr, documents, join(dir, ".mxcli", "describe"), log).catch((err) => {
     log.warn({ err }, "could not read visibility conditions and flow details; continuing without them");
-    return "";
+    return { output: "", skipped: documents.map((d) => ({ ...d, error: String(err) })) };
   });
-  const { nodes, edges, meta } = readCatalog(catalogFile, describeOutput);
-  const marketplace = await resolveContentIds(driver, readMarketplaceModules(dir, catalogFile));
+  const { nodes, edges, meta } = readCatalog(catalogFile, describe.output);
+  const marketplace = await resolveContentIds(driver, marketplaceRefs);
   for (const m of marketplace) {
     const node = nodes.find((n) => n.type === "MODULE" && n.qn === m.module);
     if (node) Object.assign(node.props, { marketplaceContentId: m.contentId, marketplaceVersion: m.version });
@@ -74,7 +83,12 @@ export async function syncBranch(driver: Driver, app: string, branch: string, lo
   ).stdout.trim().split("\x1f");
   nodes.push({
     type: "APP", qn: app, name: appName, module: "", description: "", excluded: false,
-    props: { revision, commitDate, commitMessage, syncedAt: new Date().toISOString(), mendixVersion: meta.mendix_version ?? "", syncFormat: SYNC_FORMAT },
+    props: {
+      revision, commitDate, commitMessage, syncedAt: new Date().toISOString(), mendixVersion: meta.mendix_version ?? "", syncFormat: SYNC_FORMAT,
+      // Whether DESCRIBE worked for every document; if not, skippedDocuments says which ones lack details.
+      flowDetails: describe.skipped.length === 0,
+      skippedDocuments: describe.skipped.map((d) => d.qn),
+    },
   });
 
   // 3. To Neo4j: replace the graph of this app+branch in one transaction,
@@ -220,18 +234,6 @@ async function linkApps(tx: ManagedTransaction, key: { app: string; branch: stri
      MERGE (c)-[r:CALLS_REMOTE]->(p) SET r.matchedOn = 'path'`,
     key,
   );
-}
-
-/** MDL of all pages, snippets, layouts, microflows, nanoflows and rules, in one mxcli call (so the project is only loaded once). */
-async function describeModel(mpr: string, catalogFile: string, log: Log) {
-  const script = join(dirname(catalogFile), "describe-model.mdl");
-  const documents = [...uiDocuments(catalogFile), ...flowDocuments(catalogFile)];
-  writeFileSync(script, documents.map((d) => `DESCRIBE ${d.type} ${d.qn};`).join("\n"));
-  log.info("mxcli DESCRIBE pages, snippets, layouts and flows");
-  const { stdout } = await promisify(execFile)(process.env.MXCLI || "mxcli", ["exec", "-p", mpr, script], {
-    maxBuffer: 1024 * 1024 * 1024,
-  });
-  return stdout;
 }
 
 /**
