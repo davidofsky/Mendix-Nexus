@@ -16,6 +16,7 @@ Use it to understand how an app works: what its entry points are, where which lo
 - In addition, a label per type: :Microflow, :Nanoflow, :Rule, :Page, :Snippet, :Layout, :Entity, :Attribute, :Association, :Enumeration, :Constant, :JavaAction, :JavascriptAction, :ScheduledEvent, :Navigation, :ProjectSettings, :PublishedRestService, :PublishedRestOperation, :PublishedOdataService, :ConsumedOdataService, :ContractEntity, :RestOperation, :TaskQueue, :Widget, :EnumerationValue, :JsonStructure, :MessageDefinitionCollection, :ImportMapping, :ExportMapping, :XPath, :ModuleRole, :UserRole, :App, ...
 - :Attribute (qn Module.Entity.Attribute) also has dataType, enumeration, length, required, unique, calculated, defaultValue.
 - :App (one per app+branch, qn is the app UUID, name the appName) has revision (git commit of the synced state), commitDate, commitMessage, syncedAt and mendixVersion. Check here which state you are looking at. flowDetails is false when details (Decision, Condition, Variable, ListOperation, XPath in loops, SETS) could not be read for some documents; skippedDocuments lists their qn. Flows of Marketplace modules never have these details.
+- :Microflow, :Nanoflow, :Rule, :Page and :Snippet have mdl: the document as MDL (mxcli DESCRIBE without layout lines). It can be large: read it with the describe tool, or search in it with Cypher (n.mdl CONTAINS '…'), but don't RETURN whole nodes. Layouts, flows of Marketplace modules and skippedDocuments have no mdl.
 - :Microflow, :Nanoflow and :Rule also have returnType, parameters (list of 'Name: Type' in order, e.g. 'Order: Object:Sales.Order' or 'Force: Boolean'), activityCount, complexity and applyEntityAccess.
 - :Entity also has entityType (PERSISTENT, NON_PERSISTENT or VIEW), hasEventHandlers, isExternal and externalService; an external (OData) entity additionally has entitySet, remoteName, countable, creatable, deletable and updatable.
 - :Association also has associationType (Reference = one-to-many/one-to-one, ReferenceSet = many-to-many), owner (Default or Both), storageFormat, fromEntity, toEntity, fromDeleteBehavior and toDeleteBehavior. toDeleteBehavior is what happens when you delete an object of toEntity (fromDeleteBehavior likewise for fromEntity): DeleteMeAndReferences = the associated objects are deleted too, DeleteMeButKeepReferences = only the object itself, DeleteMeIfNoReferences = deleting is refused as long as there are associated objects.
@@ -107,7 +108,7 @@ MATCH (a:Mx {app: $app, branch: $branch})-[r]->(b) RETURN type(r), a.type, b.typ
 - Relations between apps only exist for OData and for REST operations that exist as a document (consumed REST service). REST calls via a 'Call REST' action with a URL from a constant or expression are not linked; for those you only see the calling microflow.
 - EVENT does not record which event (before/after, create/commit/delete/rollback) it is.
 - Dynamic calls (e.g. via Java or reflection) are not visible.
-- Decisions: the order of actions within a branch is only in cases (in the order they were created in the model, not always the order of execution). Actions only reached via an error handler have no condition, and a loop appears as "loop" without the list it iterates over. GUARDS only points to a target if the action has one (entity, microflow, page, …).
+- Decisions: the order of actions within a branch is only in cases (in the order they were created in the model, not always the order of execution). Actions only reached via an error handler have no condition, and a loop appears as "loop" without the list it iterates over. GUARDS only points to a target if the action has one (entity, microflow, page, …). For the real order of activities, loops, arguments of calls and error handling, read the flow with the describe tool.
 - Condition expressions on an attribute of the context object (e.g. "IsDeleted in (false)") have no USES to that attribute, because the entity is not part of it; search in expression instead.
 - Member rights (MEMBER_READ/MEMBER_WRITE) have no xpath; the constraint of the access rule is on the ACCESS relation to the entity.
 - The graph is as current as the last sync. With the refresh tool you bring an app+branch up to date with the latest state on the Team Server.
@@ -207,6 +208,49 @@ export function createMcpServer(driver: Driver, log: Log) {
       inputSchema: { query: z.string(), params: z.record(z.unknown()).optional() },
     },
     ({ query, params }) => read(query, params ?? {}),
+  );
+
+  server.registerTool(
+    "describe",
+    {
+      description:
+        "Read a microflow, nanoflow, rule, page or snippet as MDL (mxcli DESCRIBE without layout lines), as of the synced revision of each branch: every activity in order, with loops, arguments of calls, retrieve limits and sorting, list operations, error handling, captions, widgets and data grid columns. Without app or branch you get every app and branch that has the document (at most 5).",
+      inputSchema: {
+        qn: z.string().describe("Qualified name, e.g. OrderManagement.ACT_PurchaseOrder_Send"),
+        app: appParam,
+        branch: branchParam,
+      },
+    },
+    async ({ qn, app, branch }) => {
+      const session = driver.session();
+      try {
+        const res = await session.executeRead((tx) =>
+          tx.run(
+            `MATCH (n:Mx {qn: $qn})
+             WHERE n.type IN ['MICROFLOW', 'NANOFLOW', 'RULE', 'PAGE', 'SNIPPET']
+               AND ($app IS NULL OR n.app = $app OR n.appName = $app) AND ($branch IS NULL OR n.branch = $branch)
+             OPTIONAL MATCH (a:App {qn: n.app, branch: n.branch})
+             RETURN n.appName AS appName, n.branch AS branch, n.type AS type, n.excluded AS excluded, n.mdl AS mdl,
+                    a.revision AS revision
+             ORDER BY appName, branch`,
+            { qn, app: app ?? null, branch: branch ?? null },
+          ),
+        );
+        const rows = res.records.map((r) => r.toObject());
+        if (!rows.length) {
+          return { isError: true, content: [{ type: "text" as const, text: `No flow, page or snippet ${qn} found.` }] };
+        }
+        const shown = rows.slice(0, 5).map((r) => {
+          const header = `-- ${r.appName} @ ${r.branch} (${r.type}${r.excluded ? ", excluded" : ""}, revision ${String(r.revision ?? "?").slice(0, 8)})`;
+          const body = r.mdl ?? "-- No MDL: a flow of a Marketplace module, a document mxcli could not describe (skippedDocuments on :App), or a branch synced before MDL was stored (refresh it).";
+          return `${header}\n${body}`;
+        });
+        if (rows.length > 5) shown.push(`-- ${rows.length - 5} more: ${rows.slice(5).map((r) => `${r.appName} @ ${r.branch}`).join(", ")}. Pass app or branch.`);
+        return { content: [{ type: "text" as const, text: shown.join("\n\n") }] };
+      } finally {
+        await session.close();
+      }
+    },
   );
 
   server.registerTool(

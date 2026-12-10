@@ -283,6 +283,12 @@ export function readCatalog(file: string, describeOutput = ""): { nodes: Node[];
     // XPaths, values, variables and list operations in flows (from DESCRIBE).
     readFlowDetails(parseFlows(describeOutput), all, byKey, add, edge, resolve, uses, { xpaths, returnTypes, generalizations, sides });
 
+    // The MDL of each described document as a property, for the describe tool and searching in it.
+    for (const d of splitDocuments(describeOutput)) {
+      const node = byKey.get(`${d.type}|${d.qn}`);
+      if (node) node.props.mdl = d.mdl;
+    }
+
     // Visibility and editability of widgets (from DESCRIBE, because the catalog doesn't have them).
     for (const c of parseConditions(describeOutput)) {
       const docType = resolve(c.document, [c.documentType, "PAGE", "SNIPPET", "LAYOUT"]);
@@ -480,6 +486,35 @@ export function parseConditions(mdl: string): WidgetCondition[] {
   return out;
 }
 
+// Layout of a flow in Studio Pro; says nothing about what the flow does.
+const LAYOUT_LINE = /^\s*@(?:position|curve|anchor|merge)\(/;
+// Layouts have no MDL: mxcli only writes a comment for them.
+const DOCUMENT_HEADER = /^create (?:or modify )?(microflow|nanoflow|rule|page|snippet) ([\w.]+)/i;
+// What mxcli writes directly above a header and belongs to that document: its description and @excluded.
+const DOCUMENT_PREAMBLE = /^(?:\/\*\*?|\s\*|\s?\*\/|@excluded\b)/;
+
+/**
+ * The MDL per document in the output of DESCRIBE, without layout lines: from the description above its
+ * `create … ` header up to the next document. Flows end with a `/` line, which is left out.
+ */
+export function splitDocuments(mdl: string): { type: string; qn: string; mdl: string }[] {
+  const lines = mdl.split(/\r?\n/);
+  const starts: { line: number; type: string; qn: string }[] = [];
+  lines.forEach((l, i) => {
+    const h = l.match(DOCUMENT_HEADER);
+    if (!h) return;
+    let line = i;
+    while (line > 0 && DOCUMENT_PREAMBLE.test(lines[line - 1])) line--;
+    starts.push({ line, type: h[1].toUpperCase(), qn: h[2] });
+  });
+  return starts.map((s, i) => {
+    const body = lines.slice(s.line, starts[i + 1]?.line ?? lines.length).filter((l) => !LAYOUT_LINE.test(l) && l !== "/");
+    // mxcli prints "Connected to: …" once per batch; it is no part of a document.
+    while (body.length && (!body.at(-1)!.trim() || body.at(-1)!.startsWith("Connected to:"))) body.pop();
+    return { type: s.type, qn: s.qn, mdl: body.join("\n") };
+  });
+}
+
 /** Text between the parenthesis at lines[i][start] and its matching closing parenthesis, possibly over several lines. */
 function parenthesized(lines: string[], i: number, start: number): string {
   let depth = 0, quote = false, out = "";
@@ -533,9 +568,23 @@ const FLOW_STATEMENT = /^(?:declare|set|change|retrieve|add|remove|clear)\s|^\$\
 export function parseFlows(mdl: string): ParsedFlow[] {
   const out: ParsedFlow[] = [];
   let flow: ParsedFlow | undefined, inBody = false, position = "", pending = "";
-  let buf: string[] | undefined, depth = 0, quote = false;
+  let buf: string[] | undefined, depth = 0, quote = false, comment = false;
   for (const line of mdl.split(/\r?\n/)) {
+    // Comments (`/** description */` above a document, `-- WARNING …` from mxcli) are skipped: an apostrophe in
+    // them (e.g. "pagina's") would otherwise open a string that never closes and lose every flow after it.
+    if (comment) {
+      comment = !line.includes("*/");
+      continue;
+    }
     const atStart = depth === 0 && !quote && !buf;
+    if (atStart) {
+      const text = line.trim();
+      if (text.startsWith("--")) continue;
+      if (text.startsWith("/*")) {
+        comment = !text.includes("*/", 2);
+        continue;
+      }
+    }
     // Scan the line; `end` is where a top-level `;` ends the statement being read.
     let end = -1;
     for (let c = 0; c < line.length; c++) {

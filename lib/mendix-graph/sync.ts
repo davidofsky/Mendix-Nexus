@@ -11,7 +11,7 @@ import { queueWrite } from "./db";
 import { readMarketplaceModules, refreshMarketplace, resolveContentIds, type MarketplaceModuleRef } from "./marketplace";
 
 // Raise when the sync writes something new to the graph: branches synced with an older format are synced again.
-export const SYNC_FORMAT = 6; // 2: marketplace modules, 3: also those of Mendix 11 apps, 4: also those without content ID, 5: flow details (XPath in loops, SETS, Variable, ListOperation), 6: DESCRIBE in parallel batches, without Marketplace flows, flowDetails/skippedDocuments on :App
+export const SYNC_FORMAT = 7; // 2: marketplace modules, 3: also those of Mendix 11 apps, 4: also those without content ID, 5: flow details (XPath in loops, SETS, Variable, ListOperation), 6: DESCRIBE in parallel batches, without Marketplace flows, flowDetails/skippedDocuments on :App, 7: mdl per document, flow details after comments with an apostrophe
 
 const gitBaseUrl = process.env.MENDIX_GIT_URL ?? "https://git.api.mendix.com";
 
