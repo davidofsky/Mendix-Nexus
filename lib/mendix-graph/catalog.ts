@@ -487,7 +487,7 @@ export function parseConditions(mdl: string): WidgetCondition[] {
 }
 
 // Layout of a flow in Studio Pro; says nothing about what the flow does.
-const LAYOUT_LINE = /^\s*@(?:position|curve|anchor|merge)\(/;
+const LAYOUT_LINE = /^\s*@(?:position|curve|anchor|merge|start)\(/;
 // Separators between documents: `/` after a flow (older mxcli), `mdl 1;` before each document (mxcli 0.33).
 const SEPARATOR_LINE = /^(?:\/|mdl \d+;)$/;
 // Layouts have no MDL: mxcli only writes a comment for them.
