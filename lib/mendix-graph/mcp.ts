@@ -242,7 +242,7 @@ export function createMcpServer(driver: Driver, log: Log) {
         }
         const shown = rows.slice(0, 5).map((r) => {
           const header = `-- ${r.appName} @ ${r.branch} (${r.type}${r.excluded ? ", excluded" : ""}, revision ${String(r.revision ?? "?").slice(0, 8)})`;
-          const body = r.mdl ?? "-- No MDL: a flow of a Marketplace module, a document mxcli could not describe (skippedDocuments on :App), or a branch synced before MDL was stored (refresh it).";
+          const body = r.mdl ?? "-- No MDL: a flow of a Marketplace module, a document that is only referenced but not in the model (no name; e.g. called from an excluded flow), a document mxcli could not describe (skippedDocuments on :App), or a branch synced before MDL was stored (refresh it).";
           return `${header}\n${body}`;
         });
         if (rows.length > 5) shown.push(`-- ${rows.length - 5} more: ${rows.slice(5).map((r) => `${r.appName} @ ${r.branch}`).join(", ")}. Pass app or branch.`);

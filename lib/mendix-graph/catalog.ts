@@ -488,6 +488,8 @@ export function parseConditions(mdl: string): WidgetCondition[] {
 
 // Layout of a flow in Studio Pro; says nothing about what the flow does.
 const LAYOUT_LINE = /^\s*@(?:position|curve|anchor|merge)\(/;
+// Separators between documents: `/` after a flow (older mxcli), `mdl 1;` before each document (mxcli 0.33).
+const SEPARATOR_LINE = /^(?:\/|mdl \d+;)$/;
 // Layouts have no MDL: mxcli only writes a comment for them.
 const DOCUMENT_HEADER = /^create (?:or modify )?(microflow|nanoflow|rule|page|snippet) ([\w.]+)/i;
 // What mxcli writes directly above a header and belongs to that document: its description and @excluded.
@@ -495,7 +497,7 @@ const DOCUMENT_PREAMBLE = /^(?:\/\*\*?|\s\*|\s?\*\/|@excluded\b)/;
 
 /**
  * The MDL per document in the output of DESCRIBE, without layout lines: from the description above its
- * `create … ` header up to the next document. Flows end with a `/` line, which is left out.
+ * `create … ` header up to the next document. Separator lines between documents are left out.
  */
 export function splitDocuments(mdl: string): { type: string; qn: string; mdl: string }[] {
   const lines = mdl.split(/\r?\n/);
@@ -508,7 +510,7 @@ export function splitDocuments(mdl: string): { type: string; qn: string; mdl: st
     starts.push({ line, type: h[1].toUpperCase(), qn: h[2] });
   });
   return starts.map((s, i) => {
-    const body = lines.slice(s.line, starts[i + 1]?.line ?? lines.length).filter((l) => !LAYOUT_LINE.test(l) && l !== "/");
+    const body = lines.slice(s.line, starts[i + 1]?.line ?? lines.length).filter((l) => !LAYOUT_LINE.test(l) && !SEPARATOR_LINE.test(l));
     // mxcli prints "Connected to: …" once per batch; it is no part of a document.
     while (body.length && (!body.at(-1)!.trim() || body.at(-1)!.startsWith("Connected to:"))) body.pop();
     return { type: s.type, qn: s.qn, mdl: body.join("\n") };
